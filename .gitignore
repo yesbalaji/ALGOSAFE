@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+
+.venv/
+__pycache__/
+*.pyc
+
+node_modules/
+.next/
+dist/
+
+data/raw/
+data/outbox.db
+data/*.sqlite
+
+.DS_Store
