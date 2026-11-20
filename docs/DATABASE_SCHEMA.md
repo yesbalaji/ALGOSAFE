@@ -1,7 +1,7 @@
-# ALGOSAFE Database Architecture & Entity Specifications
-**Target Database:** Supabase PostgreSQL (PostgreSQL 15+)  
-**Version:** 1.0.0 (Milestone: Database Foundation)  
-**Standard:** Strict Multi-Tenant Isolation with Row Level Security (RLS)  
+﻿# ALGOSAFE Database Architecture & Entity Specifications
+**Target Database:** Supabase PostgreSQL (PostgreSQL 15+)
+**Version:** 2.0.0 (Hardened Production Schema)
+**Standard:** Strict Multi-Tenant Isolation with Row Level Security (RLS) & Defense-in-Depth
 
 ---
 
@@ -9,12 +9,16 @@
 
 The ALGOSAFE database schema is engineered specifically for autonomous infrastructure and network observability with uncompromising privacy guarantees. The foundational database tenets are:
 
-1. **Strict Multi-Tenancy:** All operational entities maintain a foreign key to `organizations(id)` and are guarded by PostgreSQL Row Level Security (RLS). Cross-tenant queries are structurally blocked at the database engine level.
-2. **Zero-Raw-Data Storage:** Cloud tables store strictly aggregated, normalized metadata, gauges, counters, latencies, and SHA-256 cryptographic proof hashes. No raw payloads, process command-line arguments, queries, or raw log strings are stored.
-3. **Deterministic Idempotency:** The `telemetry_events` table enforces a compound unique constraint `(organization_id, batch_id, client_event_id)`. Retried batches or duplicate submissions from offline buffer flushes never corrupt telemetry baselines or result in duplicated records.
-4. **UTC Microsecond Precision & Out-of-Order Handling:** All temporal data types are `TIMESTAMPTZ` evaluated in UTC. Events distinguish `recorded_at_utc` (the edge event time) from `ingested_at_utc` (the cloud arrival time), allowing accurate reconstruction of delayed telemetry streams without skewing statistical baselines.
-5. **Cryptographic Egress Auditability:** Every telemetry batch is linked to a SHA-256 frame hash in `egress_proofs`, enabling mathematical verification between what left the local collector and what entered cloud storage.
-6. **Append-Only Immutability:** Audit logs, telemetry events, heartbeats, evidence records, and cryptographic proofs do not possess `UPDATE` or `DELETE` RLS policies, ensuring high compliance and non-repudiation.
+1. **Strict Multi-Tenancy & Composite Foreign Keys:** All operational entities maintain an `organization_id` foreign key and are guarded by PostgreSQL Row Level Security (RLS). To prevent cross-tenant component linking, child tables enforce composite foreign keys `(organization_id, parent_id) REFERENCES parent_table(organization_id, id)`.
+2. **Supabase-Managed Authentication:** User authentication is managed natively by Supabase `auth.users`. No mock or redundant `auth` schemas exist in production migrations. The `public.user_profiles` table maintains a cascading foreign key to `auth.users(id)`.
+3. **Safe Transactional Onboarding:** Direct unauthenticated or unmanaged insertions into `organizations` are structurally prohibited. New organizations and their initial owner membership are provisioned atomically via the hardened `public.create_organization_with_owner(name, slug)` `SECURITY DEFINER` function.
+4. **Role Escalation Protection:** Role transitions and membership additions are governed by strict RLS policies and the `trg_memberships_enforce_hierarchy` trigger. Administrators cannot create owners, promote themselves, or modify/demote existing owners. The platform enforces an invariant preventing removal or demotion of the final organization owner.
+5. **Trusted Ingestion Boundary:** Ordinary authenticated dashboard users cannot manufacture or forge telemetry, heartbeats, egress proofs, incident evidence, or audit records. The FastAPI backend authenticates collectors independently via hashed tokens, validates payloads against approved metadata schemas, and ingests records using a protected server-side `service_role` credential.
+6. **Zero-Raw-Data Storage & Data Minimization:** Cloud tables store strictly aggregated, normalized metadata, gauges, counters, latencies, and SHA-256 cryptographic proof hashes. Database check constraints reject records containing sensitive keys (e.g. `password`, `token`, `secret`, `raw_log`). Raw logs and commands remain exclusively on the edge host.
+7. **Deterministic Idempotency:** The `telemetry_events` table enforces a compound unique constraint `(organization_id, batch_id, client_event_id)`. Retried batches or duplicate submissions from offline buffer flushes never corrupt telemetry baselines or result in duplicated records.
+8. **UTC Microsecond Precision & Timezone Isolation:** All temporal fields use `TIMESTAMPTZ` with `DEFAULT now()`. Fragile conversions like `timezone('utc', now())` are eliminated to prevent implicit timezone casting distortion across non-UTC client sessions. Source node timezones are preserved in dedicated `source_timezone` metadata columns.
+9. **Cryptographic Egress Auditability:** Every telemetry batch is linked to a SHA-256 frame hash in `egress_proofs`, enabling mathematical verification between what left the local collector and what entered cloud storage.
+10. **Append-Only Immutability:** Audit logs, telemetry events, heartbeats, evidence records, and cryptographic proofs do not possess `UPDATE` or `DELETE` RLS policies, ensuring high compliance and non-repudiation.
 
 ---
 
@@ -27,17 +31,17 @@ erDiagram
     ORGANIZATIONS ||--o{ PRIVACY_POLICIES : configures
     ORGANIZATIONS ||--o{ INCIDENTS : tracks
     ORGANIZATIONS ||--o{ AUDIT_LOGS : records
-    
+
     USER_PROFILES ||--o{ MEMBERSHIPS : holds
-    
+
     COLLECTORS ||--o{ COLLECTOR_HEARTBEATS : emits
     COLLECTORS ||--o{ TELEMETRY_EVENTS : streams
     COLLECTORS ||--o{ EGRESS_PROOFS : proves
     COLLECTORS ||--o{ INCIDENTS : associates
-    
+
     INCIDENTS ||--o{ INCIDENT_EVIDENCE : contains
     TELEMETRY_EVENTS ||--o{ INCIDENT_EVIDENCE : references
-    
+
     ORGANIZATIONS {
         uuid id PK
         text slug UK
@@ -48,7 +52,7 @@ erDiagram
     }
 
     USER_PROFILES {
-        uuid id PK
+        uuid id PK_FK
         text email UK
         text full_name
         text avatar_url
@@ -72,10 +76,11 @@ erDiagram
         text hostname_hash
         text os_type
         text agent_version
-        text api_key_hash
-        text api_key_prefix
+        text api_key_hash UK
+        varchar api_key_prefix
         text status
         text current_health_state
+        text source_timezone
         timestamptz last_heartbeat_at
         timestamptz created_at
         timestamptz updated_at
@@ -85,6 +90,7 @@ erDiagram
         uuid id PK
         uuid organization_id FK
         uuid collector_id FK
+        text source_timezone
         timestamptz sent_at_utc
         timestamptz received_at_utc
         int clock_skew_ms
@@ -101,6 +107,7 @@ erDiagram
         uuid batch_id
         text client_event_id
         text event_type
+        text source_timezone
         timestamptz recorded_at_utc
         timestamptz ingested_at_utc
         text health_state
@@ -163,6 +170,7 @@ erDiagram
         uuid organization_id FK
         uuid collector_id FK
         uuid batch_id
+        text source_timezone
         timestamptz transmitted_at_utc
         int payload_byte_size
         char sha256_checksum
@@ -191,69 +199,77 @@ erDiagram
 ## 3. Detailed Entity Specifications
 
 ### 1. `organizations`
-Defines the top-level tenant boundaries. Every operational resource in the platform is isolated by `organization_id`.
+Defines top-level tenant boundaries. Every operational resource in the platform is isolated by `organization_id`.
 * **Primary Key:** `id UUID` (generated via `gen_random_uuid()`).
-* **Constraints:** `uq_organizations_slug UNIQUE (slug)`.
-* **Triggers:** Automatic UTC timestamp update on mutation.
+* **Constraints:** `CONSTRAINT uq_organizations_slug UNIQUE (slug)`, `CHECK (data_retention_days >= 7 AND data_retention_days <= 365)`.
+* **Onboarding Policy:** Direct `INSERT` by authenticated users is disabled. Tenants are provisioned exclusively via the transactional `SECURITY DEFINER` function `public.create_organization_with_owner(name, slug)`.
+* **Triggers:** `trg_organizations_updated_at` (sets `updated_at = now()`) and `trg_organizations_before_delete` (sets transactional deletion context).
 
 ### 2. `user_profiles`
 Maintains user identity metadata synchronized with Supabase `auth.users`.
 * **Primary Key:** `id UUID REFERENCES auth.users(id) ON DELETE CASCADE`.
-* **Constraints:** `uq_user_profiles_email UNIQUE (email)`.
+* **Constraints:** `CONSTRAINT uq_user_profiles_email UNIQUE (email)`.
+* **RLS:** Users can view their own profile and profiles of peers within their shared organizations; mutation is restricted to the user themselves (`id = auth.uid()`).
 
 ### 3. `memberships`
 Implements multi-tenant Role-Based Access Control (RBAC).
 * **Roles:** `owner`, `admin`, `analyst`, `viewer`.
-* **Constraints:** `UNIQUE(organization_id, user_id)`.
-* **Index:** `(organization_id, role)` and `(user_id)` for high-throughput tenant lookup.
+* **Constraints:** `CONSTRAINT uq_memberships_org_user UNIQUE (organization_id, user_id)`.
+* **Triggers:** `trg_memberships_enforce_hierarchy` enforces:
+  - Initial membership for an organization must be `owner`.
+  - Administrators cannot assign or invite `owner` roles.
+  - Members cannot alter their own roles or self-promote.
+  - Administrators cannot modify, demote, or delete `owner` accounts.
+  - The final remaining owner of an organization cannot be deleted or demoted.
 
 ### 4. `collectors`
 Registers local privacy-preserving telemetry daemons installed on infrastructure nodes.
 * **Security:** Plaintext API keys are **never stored**. Only `api_key_hash` (SHA-256) and a non-sensitive prefix `api_key_prefix` (e.g. `as_live_...`) are persisted.
-* **Privacy:** Hostnames are hashed (`hostname_hash`) prior to storage if required by privacy policy.
-* **Health States:** Four discrete states: `excellent`, `good`, `fair`, `poor`.
-* **Constraints:** `UNIQUE(organization_id, name)`.
+* **Timezone Safety:** Captures `source_timezone TEXT NOT NULL DEFAULT 'UTC'`.
+* **Composite Integrity:** `CONSTRAINT uq_collectors_org_id UNIQUE (organization_id, id)` enables downstream composite foreign key enforcement.
+* **Constraints:** `CONSTRAINT uq_collectors_org_name UNIQUE (organization_id, name)`, `CONSTRAINT uq_collectors_api_key_hash UNIQUE (api_key_hash)`.
 
 ### 5. `collector_heartbeats`
-Liveness monitoring and agent operational diagnostics.
-* **Clock Skew Tracking:** Calculates `clock_skew_ms` between `sent_at_utc` and `received_at_utc` to identify local time drifting.
-* **Buffer Queue Monitoring:** Tracks `buffer_queue_depth` to signal offline buffering backlogs.
-* **Immutability:** Append-only table without mutation policies.
+Liveness monitoring, health auditing, and agent operational diagnostics.
+* **Composite Foreign Key:** `CONSTRAINT fk_heartbeats_collector FOREIGN KEY (organization_id, collector_id) REFERENCES public.collectors(organization_id, id) ON DELETE CASCADE`. Prevents associating heartbeats with collectors of a foreign tenant.
+* **Ingestion Gate:** RLS `INSERT` policy restricted strictly to `auth.role() = 'service_role'`. Dashboard users cannot forge heartbeat records.
+* **Immutability:** Append-only ledger with zero `UPDATE` or `DELETE` policies.
 
 ### 6. `telemetry_events`
 Stores scrubbed, metadata-only time-series metric packets.
-* **Idempotency Guarantee:** `UNIQUE (organization_id, batch_id, client_event_id)` ensures duplicate deliveries from offline buffer flushes are silently de-duplicated.
-* **Health Scoring:** Stores the calculated `health_state` (`excellent`, `good`, `fair`, `poor`) and exact `composite_score` (0.00–100.00).
-* **Payload Structure:** `metrics_payload JSONB` contains strictly numeric metric dimensions (CPU %, memory %, disk I/O bytes/sec, TCP socket counts, packet drop rate, probe latencies).
-* **Proof Linkage:** Carries `egress_proof_hash` referencing the local audit frame.
+* **Composite Foreign Key:** `CONSTRAINT fk_telemetry_collector FOREIGN KEY (organization_id, collector_id) REFERENCES public.collectors(organization_id, id) ON DELETE CASCADE`.
+* **Idempotency Guarantee:** `CONSTRAINT uq_telemetry_idempotency UNIQUE (organization_id, batch_id, client_event_id)` ensures duplicate deliveries from offline buffer flushes are silently rejected.
+* **Data Minimization:** `CONSTRAINT chk_telemetry_payload_no_secrets` uses the PostgreSQL JSONB key existence operator (`?|`) to reject payloads containing sensitive keys (`password`, `secret`, `token`, `auth`, `authorization`, `cookie`, `raw_log`, `raw_payload`, `cmdline`, `args`).
+* **Ingestion Gate:** RLS `INSERT` restricted strictly to `auth.role() = 'service_role'`.
 
 ### 7. `incidents`
 Tracks correlated AIOps anomalies grouped into unified operational incidents.
-* **Root Cause Categories:** `cpu_saturation`, `memory_exhaustion`, `disk_io_bottleneck`, `network_socket_churn`, `packet_loss`, `latency_degradation`, `composite_cascade`, `unknown`.
-* **Explainability:** Stores `deterministic_summary` (rule-based causal diagnostics) and optional `ai_explanation` (Groq AI-generated contextual root cause analysis).
-* **Playbook:** `recommendation_playbook JSONB` holds step-by-step mitigation actions.
+* **Composite Foreign Key:** `CONSTRAINT fk_incidents_collector FOREIGN KEY (organization_id, collector_id) REFERENCES public.collectors(organization_id, id) ON DELETE SET NULL`.
+* **Composite Unique Constraint:** `CONSTRAINT uq_incidents_org_id UNIQUE (organization_id, id)` supports child evidence linkage.
+* **Lifecycle:** `severity IN ('low', 'medium', 'high', 'critical')`, `status IN ('open', 'investigating', 'mitigated', 'resolved', 'dismissed')`.
 
 ### 8. `incident_evidence`
-Mathematical and statistical proof attributing telemetry anomalies to an incident.
-* **Statistical Metrics:** Records `baseline_value`, `observed_value`, and standard deviation multiplier `z_score`.
-* **Evidence Types:** `statistical_anomaly`, `threshold_breach`, `temporal_correlation`.
+Statistical and anomaly evidence attributing telemetry signals to an incident.
+* **Composite Foreign Keys:**
+  - `CONSTRAINT fk_incident_evidence_incident FOREIGN KEY (organization_id, incident_id) REFERENCES public.incidents(organization_id, id) ON DELETE CASCADE`.
+  - `CONSTRAINT fk_incident_evidence_telemetry FOREIGN KEY (organization_id, telemetry_event_id) REFERENCES public.telemetry_events(organization_id, id) ON DELETE SET NULL`.
+* **Ingestion Gate:** Insertions restricted to `auth.role() = 'service_role'`.
 
 ### 9. `privacy_policies`
-Tenant-configurable privacy parameters and redaction enforcement rules.
-* **Settings:** `mask_hostnames`, `mask_ip_addresses`, `drop_process_args`, `drop_raw_payloads`.
-* **Whitelist:** `allowed_metric_keys TEXT[]` restricts ingestion to authorized dimensions.
-* **Max Payload:** Hard constraint `max_payload_bytes <= 262144` (256 KB) prevents buffer stuffing.
+Tenant-configurable privacy parameters and boundary rules.
+* **Configuration:** `mask_hostnames`, `mask_ip_addresses`, `drop_process_args`, `drop_raw_payloads`.
+* **Constraints:** `CONSTRAINT uq_privacy_policies_org_version UNIQUE (organization_id, policy_version)`, `CHECK (max_payload_bytes > 0 AND max_payload_bytes <= 262144)`.
 
 ### 10. `egress_proofs`
 Cryptographic proof receipts published by the local collector and verified during ingestion.
-* **Verification:** `sha256_checksum CHAR(64)` matching the exact byte stream transmitted over the wire.
-* **Status:** `certified_metadata_only`, `suspicious_payload_detected`, or `rejected`.
-* **Immutability:** Append-only ledger accessible via the Egress Proof Panel.
+* **Composite Foreign Key:** `CONSTRAINT fk_egress_proofs_collector FOREIGN KEY (organization_id, collector_id) REFERENCES public.collectors(organization_id, id) ON DELETE CASCADE`.
+* **Data Minimization & Verification:** `CONSTRAINT chk_egress_checksum_format CHECK (sha256_checksum ~* '^[a-f0-9]{64}$')`, `CONSTRAINT chk_egress_metadata_no_secrets CHECK (NOT (audit_metadata ?| ...))`.
+* **Ingestion Gate:** RLS `INSERT` restricted to `auth.role() = 'service_role'`.
 
 ### 11. `audit_logs`
 Cryptographically auditable and immutable compliance activity log.
-* **Actor Classification:** `user`, `collector`, `system`, `api_key`.
-* **Privacy:** Captures `ip_address_hash` rather than raw client IP addresses.
+* **Data Minimization:** `CONSTRAINT chk_audit_logs_details_no_secrets CHECK (NOT (details ?| ARRAY['password', 'secret', 'token', 'auth', 'authorization', 'cookie']))`.
+* **Ingestion Gate:** Insertions strictly restricted to `auth.role() = 'service_role'`.
 * **Immutability:** Pure append-only log with zero update/delete permissions.
 
 ---
@@ -266,3 +282,4 @@ Indexes are intentionally placed to optimize high-throughput multi-tenant time-s
 * `(organization_id, health_state, recorded_at_utc DESC)`: Rapid filtration of unhealthy infrastructure.
 * `(organization_id, status, started_at_utc DESC)`: Immediate incident status queries.
 * `(organization_id, sha256_checksum)`: Sub-millisecond verification lookups on the Egress Proof Panel.
+* `(organization_id, role)` & `(user_id)`: Instantaneous membership and authorization evaluation for RLS helper functions.

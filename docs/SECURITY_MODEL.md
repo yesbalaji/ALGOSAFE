@@ -1,105 +1,159 @@
 # ALGOSAFE Security Model & Tenant Isolation Architecture
-**Project:** ALGOSAFE (CICADA HACKATHON 2026)  
-**Standard:** Zero-Trust, Zero-Raw-Data Telemetry, Defense-in-Depth  
+**Project:** ALGOSAFE (CICADA HACKATHON 2026)
+**Standard:** Zero-Trust, Zero-Raw-Data Telemetry, Defense-in-Depth
+**Revision:** 2.0.0 (Hardened Production Security Model)
 
 ---
 
 ## 1. Security Philosophy & Threat Model
 
-ALGOSAFE is designed around the core principle of **"Privacy-Preserving Infrastructure Observability"**. In conventional observability platforms, raw server logs, request bodies, stack traces, and database connection strings frequently leak across enterprise network boundaries into SaaS cloud providers. 
+ALGOSAFE is engineered around the core principle of **"Privacy-Preserving Infrastructure Observability"**. In traditional monitoring stacks, raw application logs, database queries, environment variables, credentials, and customer personal data (PII) frequently cross network boundaries into third-party SaaS cloud platforms.
 
-ALGOSAFE breaks this vulnerability vector by establishing an impenetrable privacy boundary at the local edge:
+ALGOSAFE breaks this vulnerability vector by establishing an absolute privacy boundary at the local edge:
 
 ```
-[ Local Infrastructure ]                           [ Cloud SaaS Boundary ]
-  +--------------------+                               +------------------+
-  | Application Logs   |  X  BLOCKED AT SOURCE         |                  |
-  | Customer Data/PII  |  X  (Never Leaves Host)       |                  |
-  | Database Queries   |  X                            |                  |
-  +--------------------+                               |                  |
-           |                                           |                  |
-           v                                           |                  |
-  +--------------------+      Strict Metadata          |                  |
-  | Privacy Scrubber   |------------------------------>| Centralized SaaS |
-  | & SHA-256 Auditor  |    Aggregated Gauges Only     | Ingestion Gate   |
-  +--------------------+    + Cryptographic Proof      +------------------+
+[ Edge Infrastructure ]                             [ FastAPI Ingestion Gateway ]           [ Centralized Supabase SaaS ]
++----------------------+                                 +-----------------------+               +-----------------------+
+|  Local Applications  |                                 |                       |               |                       |
+|  & Host OS Metrics   |                                 |  Verify Collector     |               |  Row Level Security   |
++----------------------+                                 |  Token (SHA-256)      |               |  (Tenant Isolation)   |
+           |                                             +-----------------------+               +-----------------------+
+           v                                                         |                                       ^
++----------------------+     HTTPS / Bearer Collector Token          |  Server-Side Supabase Client          |
+|  ALGOSAFE Collector  |-------------------------------------------->|  (service_role Credential)           |
+|  - Scrub PII & Args  |     Strict Metadata Payload                 |  Insert Verified Tenant ID            |
+|  - Compute SHA-256   |     + Egress Frame Checksum                 +-------------------------------------->+
+|  - Local Audit Log   |                                                                                     |
++----------------------+                                                                                     v
+                                                                                                 +-----------------------+
+                                                                                                 |  PostgreSQL Engine    |
+                                                                                                 |  - Composite FKs      |
+                                                                                                 |  - Check Constraints  |
+                                                                                                 |  - Hierarchy Triggers |
+                                                                                                 +-----------------------+
 ```
 
-### Threat Vectors Addressed
-1. **Accidental PII / Credential Leakage:** Eliminated at source via the Local Scrubber and verified via the Outbound Egress Proof.
-2. **Cross-Tenant Data Exposure:** Prevented by PostgreSQL Row Level Security (RLS) on all tenant-bearing tables.
-3. **Replay & Offline Burst Duplication:** Defeated by deterministic `(organization_id, batch_id, client_event_id)` uniqueness constraints and idempotency checking.
-4. **Cloud Compromise of Agent Credentials:** Plaintext API keys and tokens are **never stored** in the database. Only SHA-256 hashes are persisted.
-5. **Tampering with Audit Logs / Proofs:** Prohibited by structural absence of `UPDATE` and `DELETE` RLS policies on audit and proof tables.
+### Threat Vectors Defeated
+1. **Accidental PII / Credential Leakage:** Scrubbed at source by the edge collector daemon and enforced by database check constraints (`chk_telemetry_payload_no_secrets`) rejecting payloads containing sensitive keys.
+2. **Cross-Tenant Data Exposure:** Blocked by PostgreSQL Row Level Security (RLS) on all tenant-bearing tables and fortified by composite foreign keys `(organization_id, parent_id)`.
+3. **Privilege Escalation:** Structural trigger `trg_memberships_enforce_hierarchy` and restrictive RLS policies prevent administrators from promoting themselves, creating owners, or modifying/demoting owners.
+4. **Forged Telemetry / Proof Manufacturing:** Ordinary dashboard users have zero `INSERT` privileges on telemetry, heartbeats, evidence, egress proofs, and audit logs. Only the backend ingestion gateway running with `service_role` credentials can insert verified telemetry.
+5. **Replay & Offline Burst Duplication:** Defeated by deterministic `(organization_id, batch_id, client_event_id)` uniqueness constraints and idempotency checking.
+6. **Compromise of Agent Credentials:** Plaintext API keys and tokens are **never stored** in the database. Only SHA-256 hashes are persisted.
+7. **Service-Role Key Exposure:** The Supabase `service_role` key is strictly a backend secret. It is never bundled in frontend clients or used as the collector authentication credential.
+8. **Tampering with Audit Logs / Proofs:** Prohibited by structural absence of `UPDATE` and `DELETE` RLS policies on audit and proof tables.
 
 ---
 
-## 2. Tenant Isolation & Row Level Security (RLS)
+## 2. Safe Organization Onboarding Flow
 
-All database operations execute under strict Row Level Security. Tenant isolation is enforced inside the database engine, ensuring that application code bugs cannot cause cross-tenant data leakage.
+To eliminate circular deadlocks between organization creation and owner membership insertion, direct `INSERT` operations on `public.organizations` are blocked for authenticated users.
 
-### Security Definer Helper Functions
-Two hardened, security-definer helper functions govern tenant access:
+Onboarding executes via a hardened transactional `SECURITY DEFINER` function:
 
 ```sql
--- 1. Evaluates all valid tenant IDs accessible to the session
-public.current_user_tenant_ids() RETURNS TABLE (organization_id UUID)
-
--- 2. Checks role membership within a specific organization
-public.has_tenant_role(p_organization_id UUID, p_roles TEXT[]) RETURNS BOOLEAN
+public.create_organization_with_owner(p_name TEXT, p_slug TEXT) RETURNS UUID
 ```
-Both functions execute with `SECURITY DEFINER` and have their search paths pinned to `public` to prevent search path poisoning.
 
-### Row Level Security Policy Matrix
+### Onboarding Security Specifications:
+1. **Session-Derived Ownership:** The function derives the initial owner strictly from `auth.uid()`. Callers cannot pass an arbitrary user ID or role.
+2. **Input Validation:** Enforces strict slug validation (`^[a-z0-9]+(?:-[a-z0-9]+)*$`, 3–64 characters) and organization name constraints (1–255 characters).
+3. **Atomic Execution:** Inserts the organization record and the first `owner` membership in a single atomic database transaction. Any failure rolls back both insertions.
+4. **Search Path Hardening:** Executed with `SET search_path = ''` to prevent search path hijacking.
+5. **Least Privilege:** Function execution is explicitly revoked from `PUBLIC` and `anon`, and granted only to `authenticated` and `service_role`.
+
+---
+
+## 3. Row Level Security (RLS) Policy Matrix
+
+All database operations execute under strict Row Level Security. Tenant isolation is enforced inside the database engine:
 
 | Table | SELECT Policy | INSERT Policy | UPDATE Policy | DELETE Policy |
 | :--- | :--- | :--- | :--- | :--- |
-| `organizations` | Org members | Authenticated users | `owner`, `admin` | `owner` only |
+| `organizations` | Tenant members | **BLOCKED** (Use `create_organization_with_owner`) | `owner`, `admin` | `owner` only |
 | `user_profiles` | Self or Org peers | Self (`auth.uid()`) | Self (`auth.uid()`) | Blocked |
-| `memberships` | Org members | `owner`, `admin` | `owner`, `admin` | `owner`, `admin` or Self leave |
+| `memberships` | Org members | `owner` (any role) / `admin` (non-owner, no self) | `owner` (any) / `admin` (non-owner, no self) | `owner` / `admin` (non-owner) / Self (non-owner) |
 | `collectors` | Org members | `owner`, `admin`, `analyst` | `owner`, `admin` | `owner` only |
-| `collector_heartbeats` | Org members | Org members or `service_role` | **BLOCKED (Immutable)** | **BLOCKED (Immutable)** |
-| `telemetry_events` | Org members | Org members or `service_role` | **BLOCKED (Immutable)** | **BLOCKED (Immutable)** |
+| `collector_heartbeats` | Org members | `service_role` only | **BLOCKED (Immutable)** | **BLOCKED (Immutable)** |
+| `telemetry_events` | Org members | `service_role` only | **BLOCKED (Immutable)** | **BLOCKED (Immutable)** |
 | `incidents` | Org members | `owner`, `admin`, `analyst` or `service_role` | `owner`, `admin`, `analyst` | `owner` only |
-| `incident_evidence` | Org members | `owner`, `admin`, `analyst` or `service_role` | **BLOCKED (Immutable)** | **BLOCKED (Immutable)** |
+| `incident_evidence` | Org members | `service_role` only | **BLOCKED (Immutable)** | **BLOCKED (Immutable)** |
 | `privacy_policies` | Org members | `owner`, `admin` | `owner`, `admin` | `owner` only |
-| `egress_proofs` | Org members | Org members or `service_role` | **BLOCKED (Immutable)** | **BLOCKED (Immutable)** |
-| `audit_logs` | `owner`, `admin`, `analyst` | Org members or `service_role` | **BLOCKED (Immutable)** | **BLOCKED (Immutable)** |
+| `egress_proofs` | Org members | `service_role` only | **BLOCKED (Immutable)** | **BLOCKED (Immutable)** |
+| `audit_logs` | `owner`, `admin`, `analyst` | `service_role` only | **BLOCKED (Immutable)** | **BLOCKED (Immutable)** |
+
+### Security Definer Helper Functions
+All tenant context evaluation functions operate with pinned empty search paths:
+* `public.current_user_tenant_ids()`: Returns all active tenant IDs for `auth.uid()`.
+* `public.has_tenant_role(p_organization_id, p_roles)`: Evaluates whether the caller holds authorized roles within a tenant.
 
 ---
 
-## 3. Role-Based Access Control (RBAC)
+## 4. Role-Based Access Control (RBAC) & Escalation Protections
 
 ALGOSAFE defines four distinct organizational roles:
+* **Owner (`owner`):** Full tenant authority, billing, membership management, collector registration, privacy policy authoring, tenant deletion.
+* **Admin (`admin`):** Operational management: manages collectors, configures privacy policies, manages non-owner team memberships.
+* **Analyst (`analyst`):** Observability investigator: registers collectors, updates incident lifecycle states, reviews telemetry and audit logs.
+* **Viewer (`viewer`):** Read-only stakeholder: inspects fleet health states, telemetry charts, incident reports, and the Egress Proof Panel.
 
-1. **Owner (`owner`):** Complete authority over the organization, billing, membership invitations/demotions, collector enrollment/revocation, policy overrides, and tenant deletion.
-2. **Admin (`admin`):** Full operational control: manages collectors, configures privacy policies, adjusts alerting thresholds, and manages team memberships (excluding owner deletion).
-3. **Analyst (`analyst`):** Technical investigator: registers collector nodes, updates incident lifecycle states, reviews telemetry, and analyzes correlated root cause reports. Cannot modify privacy policies or remove users.
-4. **Viewer (`viewer`):** Read-only stakeholder: inspects fleet health states, views telemetry charts, reviews incident reports, and audits the Egress Proof Panel. Cannot modify configuration or operational states.
-
----
-
-## 4. Collector Credential & Token Hygiene
-
-Local telemetry collectors authenticate to the centralized SaaS ingestion gateway via high-entropy tokens:
-
-1. **Token Generation:** The collector agent token is generated upon enrollment (e.g. `as_live_8f3a9d21...`).
-2. **Hashing at Rest:** The cloud database **never** receives or stores the raw token string. It stores:
-   * `api_key_hash`: Hex-encoded SHA-256 hash of the token.
-   * `api_key_prefix`: The first 12 characters of the token (e.g. `as_live_8f3a`), allowing operators to identify which token is deployed without exposing secret material.
-3. **Verification:** Ingestion requests transmit the token in the `Authorization: Bearer <token>` header. The gateway computes `SHA256(token)` in constant time and compares it against `collectors.api_key_hash`.
-4. **Revocation:** Changing a collector's status to `revoked` immediately invalidates ingestion requests from that node.
+### Invariants Enforced by `trg_memberships_enforce_hierarchy`:
+1. **No Owner Creation by Admins:** Administrators cannot invite, create, or promote users to the `owner` role.
+2. **No Self-Promotion:** Users cannot update their own membership row to elevate privileges.
+3. **Admin Subordination:** Administrators cannot alter, demote, or delete an `owner` membership.
+4. **Last Owner Preservation:** The final remaining owner of an active organization cannot be demoted or deleted. Attempting to remove the sole owner raises an `integrity_constraint_violation` exception.
+5. **Initial Member Invariant:** The first member added to an organization must hold the `owner` role.
 
 ---
 
-## 5. Cryptographic Egress Proof Audit Trail
+## 5. Backend Collector Authentication & Service-Role Separation
 
-To provide verifiable mathematical certainty that raw data never exits the local infrastructure:
+### Critical Architectural Separation:
+* **Collector Token (`as_live_...`):** High-entropy bearer token deployed with the edge collector. Authenticates the collector to the FastAPI Ingestion Gateway.
+* **Supabase `service_role` Key:** Server-side administrative secret held strictly within the FastAPI environment. Bypasses RLS to insert verified, sanitized records.
 
-1. **Local Frame Hashing:** When the local collector agent prepares a telemetry batch, it canonicalizes the JSON payload and computes a SHA-256 checksum:
+```
+[ Edge Collector ]                     [ FastAPI Gateway ]                      [ Supabase PostgreSQL ]
+        |                                       |                                         |
+        |--- 1. POST /api/v1/telemetry -------->|                                         |
+        |    Header: Bearer as_live_xxx         |                                         |
+        |    Payload: Metadata + Checksum       |                                         |
+        |                                       |--- 2. Hash token (SHA-256)              |
+        |                                       |--- 3. Lookup collector in DB ---------->|
+        |                                       |<-- Returns organization_id & status ----|
+        |                                       |                                         |
+        |                                       |--- 4. Verify token & active status      |
+        |                                       |--- 5. Validate schema & sanitize        |
+        |                                       |--- 6. Verify SHA-256 payload checksum   |
+        |                                       |                                         |
+        |                                       |--- 7. INSERT via service_role credential|
+        |                                       |       (Sets validated organization_id)->|
+        |<-- 8. 200 OK (Batch Certified) -------|                                         |
+```
+
+### Ingestion Hygiene Rules:
+1. Collectors **never receive or use** the Supabase `service_role` key.
+2. The frontend web application **never receives** the Supabase `service_role` key.
+3. The database rejects any direct insertion into `telemetry_events`, `collector_heartbeats`, `incident_evidence`, `egress_proofs`, and `audit_logs` that originates from an authenticated frontend session (`auth.role() <> 'service_role'`).
+
+---
+
+## 6. Cryptographic Egress Evidence Integrity
+
+To mathematically guarantee that no sensitive data leaves the host:
+
+1. **Local Frame Hashing:** When the edge collector packages a telemetry batch, it canonicalizes the JSON payload and computes a SHA-256 checksum:
    $$\text{Checksum} = \text{SHA256}(\text{CanonicalJSON}(\text{batch}))$$
-2. **Audit Receipt Creation:** The local agent writes the exact outbound byte size, timestamp, item count, and hash to its local audit log.
-3. **SaaS Verification:** Upon ingestion, the backend recalculates the SHA-256 checksum across the received payload:
-   * If the hashes match and the payload strictly adheres to the metadata whitelist, an `egress_proofs` record is stored with status `certified_metadata_only`.
-   * If non-whitelisted attributes are present, the payload is rejected with status `suspicious_payload_detected`.
-4. **Egress Proof Panel:** Operators can view both the received hash and inspect the canonical metadata payload on the dashboard to verify zero sensitive data transmission.
+2. **Local Ledger:** The agent writes the exact outbound byte size, timestamp, item count, and checksum to its local immutable audit file.
+3. **Gateway Verification:** The FastAPI backend recalculates `SHA256(received_payload)`:
+   * If the hash matches and the payload adheres to the strict metadata schema, an `egress_proofs` record is stored with `privacy_compliance_status = 'certified_metadata_only'`.
+   * If hash mismatch or forbidden attributes are detected, the payload is rejected and marked `suspicious_payload_detected`.
+4. **Verification Proof Panel:** Operators can independently compare the hash in their local host logs against the `egress_proofs` ledger in the dashboard.
+
+---
+
+## 7. Known Limitations & Operational Considerations
+
+1. **Clock Skew:** Edge collectors with severe system clock drift (> 300 seconds) will register elevated `clock_skew_ms` in `collector_heartbeats`. While the database stores `received_at_utc` accurately using `now()`, extreme skew may affect time-series correlation windows until NTP synchronization is restored.
+2. **Local Buffer Capacity:** If the edge collector is partitioned from the network, telemetry is buffered locally up to the configured SQLite queue depth. Upon reconnection, idempotency constraints `(organization_id, batch_id, client_event_id)` prevent duplicates during burst flushes.
+3. **Database Connection Limits:** High collector counts require connection pooling (e.g. Supabase PgBouncer / Supavisor) in front of PostgreSQL, as each active FastAPI worker process maintains a pool of server connections.

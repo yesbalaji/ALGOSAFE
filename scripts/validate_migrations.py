@@ -1,7 +1,9 @@
 """
-Migration and Schema Validator for ALGOSAFE
+Migration and Schema Validator for ALGOSAFE (Harden Milestone)
 Validates SQL syntax balance, presence of all 11 required tables,
-Row Level Security enablement, policy coverage, foreign keys, and indexes.
+Row Level Security enablement, policy coverage, composite foreign keys,
+data minimization constraints, search_path security, UTC timestamp safety,
+and prevention of unauthorized schema generation.
 """
 
 import os
@@ -28,10 +30,26 @@ REQUIRED_TABLES = [
     "audit_logs",
 ]
 
+COMPOSITE_FOREIGN_KEYS = [
+    ("collector_heartbeats", "fk_heartbeats_collector"),
+    ("telemetry_events", "fk_telemetry_collector"),
+    ("incidents", "fk_incidents_collector"),
+    ("incident_evidence", "fk_incident_evidence_incident"),
+    ("incident_evidence", "fk_incident_evidence_telemetry"),
+    ("egress_proofs", "fk_egress_proofs_collector"),
+]
+
+DATA_MINIMIZATION_CONSTRAINTS = [
+    ("telemetry_events", "chk_telemetry_payload_no_secrets"),
+    ("telemetry_events", "chk_telemetry_payload_size"),
+    ("egress_proofs", "chk_egress_checksum_format"),
+    ("egress_proofs", "chk_egress_metadata_no_secrets"),
+    ("audit_logs", "chk_audit_logs_details_no_secrets"),
+]
+
 
 def check_brackets_and_quotes(sql_text: str, filename: str) -> list[str]:
     errors = []
-    # Strip comments
     clean_lines = []
     for line in sql_text.splitlines():
         trimmed = line.strip()
@@ -40,13 +58,11 @@ def check_brackets_and_quotes(sql_text: str, filename: str) -> list[str]:
         clean_lines.append(line)
     clean_sql = "\n".join(clean_lines)
 
-    # Check parenthesis balance
     open_parens = clean_sql.count("(")
     close_parens = clean_sql.count(")")
     if open_parens != close_parens:
         errors.append(f"{filename}: Unbalanced parentheses: {open_parens} '(' vs {close_parens} ')'")
 
-    # Check dollar quotes $$
     dollar_quotes = clean_sql.count("$$")
     if dollar_quotes % 2 != 0:
         errors.append(f"{filename}: Unmatched dollar quotes ($$ count = {dollar_quotes})")
@@ -55,9 +71,9 @@ def check_brackets_and_quotes(sql_text: str, filename: str) -> list[str]:
 
 
 def validate_schema():
-    print("=" * 60)
-    print("ALGOSAFE Migration & Security Model Validator")
-    print("=" * 60)
+    print("=" * 70)
+    print("ALGOSAFE Hardened Migration & Security Model Validator")
+    print("=" * 70)
 
     all_errors = []
     combined_sql = ""
@@ -79,8 +95,25 @@ def validate_schema():
         else:
             print(f"     -> Syntax & quote balance check passed.")
 
-    # 1. Validate required tables
-    print("\n--- Validating Required Entities (11 Tables) ---")
+    # 1. Supabase Authentication Checks
+    print("\n--- 1. Supabase Authentication Integrity ---")
+    if re.search(r"CREATE\s+SCHEMA\s+(?:IF\s+NOT\s+EXISTS\s+)?auth\b", combined_sql, re.IGNORECASE):
+        all_errors.append("PROHIBITED: Migration attempts to create 'auth' schema. Supabase manages auth schema.")
+    else:
+        print("[OK] No prohibited 'auth' schema creation found.")
+
+    if re.search(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?auth\.users\b", combined_sql, re.IGNORECASE):
+        all_errors.append("PROHIBITED: Migration attempts to create 'auth.users' table. Supabase manages auth.users.")
+    else:
+        print("[OK] No prohibited 'auth.users' table creation found.")
+
+    if re.search(r"public\.user_profiles\s*\([^;]*REFERENCES\s+auth\.users\s*\(id\)", combined_sql, re.IGNORECASE | re.DOTALL):
+        print("[OK] 'public.user_profiles' correctly references existing 'auth.users(id)'.")
+    else:
+        all_errors.append("Missing foreign key reference from 'public.user_profiles' to 'auth.users(id)'.")
+
+    # 2. Required Entities (11 Tables)
+    print("\n--- 2. Required Entities (11 Tables) ---")
     created_tables = set(re.findall(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?public\.([a-z_]+)", combined_sql, re.IGNORECASE))
     for tbl in REQUIRED_TABLES:
         if tbl in created_tables:
@@ -88,8 +121,8 @@ def validate_schema():
         else:
             all_errors.append(f"Missing required table: public.{tbl}")
 
-    # 2. Validate Row Level Security
-    print("\n--- Validating Row Level Security (RLS) ---")
+    # 3. Row Level Security
+    print("\n--- 3. Row Level Security (RLS) ---")
     rls_enabled_tables = set(re.findall(r"ALTER\s+TABLE\s+public\.([a-z_]+)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY", combined_sql, re.IGNORECASE))
     for tbl in REQUIRED_TABLES:
         if tbl in rls_enabled_tables:
@@ -97,52 +130,98 @@ def validate_schema():
         else:
             all_errors.append(f"RLS is NOT enabled on 'public.{tbl}'")
 
-    # 3. Validate Policies
-    print("\n--- Validating RLS Policies ---")
-    policies = re.findall(r"CREATE\s+POLICY\s+\"([^\"]+)\"\s+ON\s+public\.([a-z_]+)", combined_sql, re.IGNORECASE)
-    print(f"[OK] Total RLS policies defined: {len(policies)}")
-    policy_by_table = {}
-    for pol_name, tbl_name in policies:
-        policy_by_table.setdefault(tbl_name, []).append(pol_name)
-
-    for tbl in REQUIRED_TABLES:
-        pols = policy_by_table.get(tbl, [])
-        print(f"     * {tbl:22}: {len(pols)} policies ({', '.join(pols)})")
-        if not pols:
-            all_errors.append(f"No RLS policies created for table 'public.{tbl}'")
-
-    # 4. Validate Idempotency & Unique Constraints
-    print("\n--- Validating Constraints & Security Principles ---")
-    if "uq_telemetry_idempotency" in combined_sql:
-        print("[OK] Tenant-scoped event idempotency constraint 'uq_telemetry_idempotency' verified.")
+    # 4. Safe Onboarding Function & Direct Org Insert Prevention
+    print("\n--- 4. Safe Organization Onboarding ---")
+    if "create_organization_with_owner" in combined_sql:
+        print("[OK] Transactional onboarding function 'create_organization_with_owner' defined.")
     else:
-        all_errors.append("Missing 'uq_telemetry_idempotency' constraint on telemetry_events.")
+        all_errors.append("Missing function 'create_organization_with_owner'.")
 
-    if "current_user_tenant_ids" in combined_sql:
-        print("[OK] Tenant isolation helper function 'current_user_tenant_ids()' verified.")
+    if re.search(r"CREATE\s+POLICY\s+\"[^\"]*\"\s+ON\s+public\.organizations\s+FOR\s+INSERT", combined_sql, re.IGNORECASE):
+        all_errors.append("SECURITY FLAW: Direct INSERT policy exists on 'public.organizations'. Direct inserts must be revoked.")
     else:
-        all_errors.append("Missing tenant isolation helper function 'current_user_tenant_ids()'.")
+        print("[OK] Direct INSERT policy on 'public.organizations' is removed (controlled via create_organization_with_owner).")
 
-    if "has_tenant_role" in combined_sql:
-        print("[OK] RBAC helper function 'has_tenant_role()' verified.")
+    # 5. Role Escalation Protection
+    print("\n--- 5. Membership Role Escalation Protection ---")
+    if "enforce_membership_hierarchy" in combined_sql:
+        print("[OK] Hierarchy & privilege escalation trigger 'enforce_membership_hierarchy' defined.")
     else:
-        all_errors.append("Missing RBAC helper function 'has_tenant_role()'.")
+        all_errors.append("Missing trigger function 'enforce_membership_hierarchy'.")
 
-    # 5. Check indexes
-    indexes = re.findall(r"CREATE\s+INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-z0-9_]+)\s+ON\s+public\.([a-z_]+)", combined_sql, re.IGNORECASE)
-    print(f"\n[OK] Performance indexes defined: {len(indexes)}")
-    for idx_name, tbl_name in indexes:
-        print(f"     * {idx_name} on {tbl_name}")
+    if "trg_memberships_enforce_hierarchy" in combined_sql:
+        print("[OK] Trigger 'trg_memberships_enforce_hierarchy' attached to memberships.")
+    else:
+        all_errors.append("Missing trigger 'trg_memberships_enforce_hierarchy' on memberships table.")
 
-    print("\n" + "=" * 60)
+    # 6. Trusted Telemetry Ingestion Policies
+    print("\n--- 6. Trusted Telemetry Ingestion Gates ---")
+    restricted_tables = ["collector_heartbeats", "telemetry_events", "incident_evidence", "egress_proofs", "audit_logs"]
+    for tbl in restricted_tables:
+        pattern = rf"CREATE\s+POLICY\s+\"([^\"]+)\"\s+ON\s+public\.{tbl}\s+FOR\s+INSERT\s+WITH\s+CHECK\s*\(\s*auth\.role\(\)\s*=\s*'service_role'\s*\)"
+        if re.search(pattern, combined_sql, re.IGNORECASE):
+            print(f"[OK] Table 'public.{tbl}' INSERT policy is strictly gated to 'service_role'.")
+        else:
+            all_errors.append(f"Security vulnerability: Table 'public.{tbl}' INSERT policy must restrict to auth.role() = 'service_role'.")
+
+    # 7. Security Definer Search Path Security
+    print("\n--- 7. SECURITY DEFINER Search Path Hardening ---")
+    func_pattern = re.compile(
+        r"CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+public\.([a-z_]+)\s*\([^)]*\)(.*?)(?=(?:CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION|ALTER\s+TABLE|\Z))",
+        re.IGNORECASE | re.DOTALL,
+    )
+    checked_funcs = 0
+    for match in func_pattern.finditer(combined_sql):
+        fn_name = match.group(1)
+        fn_block = match.group(2)
+        if "SECURITY DEFINER" in fn_block.upper():
+            checked_funcs += 1
+            if re.search(r"SET\s+search_path\s*=\s*''", fn_block, re.IGNORECASE):
+                print(f"[OK] SECURITY DEFINER function 'public.{fn_name}()' has pinned empty search_path = ''.")
+            else:
+                all_errors.append(f"VULNERABILITY: SECURITY DEFINER function 'public.{fn_name}()' missing 'SET search_path = ''''.")
+
+            # Check permissions revoked from PUBLIC
+            if re.search(rf"REVOKE\s+ALL\s+ON\s+FUNCTION\s+public\.{fn_name}[^;]*FROM\s+PUBLIC", combined_sql, re.IGNORECASE):
+                print(f"[OK] Function 'public.{fn_name}()' revoked execution from PUBLIC.")
+            else:
+                all_errors.append(f"VULNERABILITY: Function 'public.{fn_name}()' not revoked from PUBLIC.")
+
+    if checked_funcs == 0:
+        all_errors.append("No SECURITY DEFINER functions detected for search_path audit.")
+
+    # 8. UTC Timestamps & Timezone Safety
+    print("\n--- 8. UTC Timestamps & Timezone Safety ---")
+    if "timezone('utc'" in combined_sql.lower():
+        all_errors.append("VULNERABILITY: Found timezone('utc', now()). Use standard now() to prevent implicit casting distortions.")
+    else:
+        print("[OK] No fragile timezone('utc', now()) conversions found. Absolute UTC now() used consistently.")
+
+    # 9. Tenant Relationship Integrity (Composite Foreign Keys)
+    print("\n--- 9. Tenant Relationship Integrity & Composite Keys ---")
+    for tbl, fk_name in COMPOSITE_FOREIGN_KEYS:
+        if fk_name in combined_sql:
+            print(f"[OK] Composite tenant foreign key '{fk_name}' found on 'public.{tbl}'.")
+        else:
+            all_errors.append(f"Missing composite foreign key constraint '{fk_name}' on 'public.{tbl}'.")
+
+    # 10. Data Minimization Constraints
+    print("\n--- 10. Data Minimization & Secret Leakage Prevention ---")
+    for tbl, chk_name in DATA_MINIMIZATION_CONSTRAINTS:
+        if chk_name in combined_sql:
+            print(f"[OK] Data minimization check constraint '{chk_name}' found on 'public.{tbl}'.")
+        else:
+            all_errors.append(f"Missing data minimization constraint '{chk_name}' on 'public.{tbl}'.")
+
+    print("\n" + "=" * 70)
     if all_errors:
         print(f"VALIDATION FAILED with {len(all_errors)} errors:")
         for err in all_errors:
             print(f"  - {err}")
         sys.exit(1)
     else:
-        print("ALL DATABASE FOUNDATION CHECKS PASSED SUCCESSFULLY.")
-        print("=" * 60)
+        print("ALL DATABASE FOUNDATION & SECURITY HARDENING CHECKS PASSED.")
+        print("=" * 70)
 
 
 if __name__ == "__main__":

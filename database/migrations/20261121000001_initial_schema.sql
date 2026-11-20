@@ -2,30 +2,27 @@
 -- Migration: 20261121000001_initial_schema.sql
 -- Project: ALGOSAFE - Privacy-First Infrastructure Observability & AIOps
 -- Target: Supabase PostgreSQL (PostgreSQL 15+)
--- Description: Core schema definition with 11 required entities, constraints,
---              UTC timestamps, performance indexes, and immutability triggers.
+-- Description: Core hardened schema definition with 11 entities, composite tenant
+--              foreign keys, UTC timestamp defaults, performance indexes, and
+--              strict data minimization constraints.
 -- =============================================================================
 
 -- Ensure required PostgreSQL extensions are enabled
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
--- Compatibility fallback for standalone test databases (outside full Supabase environment)
-CREATE SCHEMA IF NOT EXISTS auth;
-CREATE TABLE IF NOT EXISTS auth.users (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    email TEXT UNIQUE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
-);
-
 -- Common trigger function to automatically refresh updated_at on record mutation
+-- Pinned search_path prevents search_path poisoning attacks
 CREATE OR REPLACE FUNCTION public.set_current_timestamp_updated_at()
 RETURNS TRIGGER AS $$
 BEGIN
-    NEW.updated_at = timezone('utc'::text, now());
+    NEW.updated_at = now();
     RETURN NEW;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = '';
+
+REVOKE ALL ON FUNCTION public.set_current_timestamp_updated_at() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.set_current_timestamp_updated_at() TO authenticated, service_role;
 
 -- =============================================================================
 -- 1. ORGANIZATIONS (Tenant Boundary)
@@ -35,8 +32,8 @@ CREATE TABLE IF NOT EXISTS public.organizations (
     slug TEXT NOT NULL,
     name TEXT NOT NULL,
     data_retention_days INTEGER NOT NULL DEFAULT 30 CHECK (data_retention_days >= 7 AND data_retention_days <= 365),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT uq_organizations_slug UNIQUE (slug)
 );
 
@@ -46,15 +43,15 @@ CREATE TRIGGER trg_organizations_updated_at
     EXECUTE FUNCTION public.set_current_timestamp_updated_at();
 
 -- =============================================================================
--- 2. USER PROFILES
+-- 2. USER PROFILES (Synchronized with Supabase auth.users)
 -- =============================================================================
 CREATE TABLE IF NOT EXISTS public.user_profiles (
     id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
     email TEXT NOT NULL,
     full_name TEXT,
     avatar_url TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT uq_user_profiles_email UNIQUE (email)
 );
 
@@ -71,8 +68,8 @@ CREATE TABLE IF NOT EXISTS public.memberships (
     organization_id UUID NOT NULL REFERENCES public.organizations(id) ON DELETE CASCADE,
     user_id UUID NOT NULL REFERENCES public.user_profiles(id) ON DELETE CASCADE,
     role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'analyst', 'viewer')),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT uq_memberships_org_user UNIQUE (organization_id, user_id)
 );
 
@@ -95,10 +92,13 @@ CREATE TABLE IF NOT EXISTS public.collectors (
     api_key_prefix VARCHAR(16) NOT NULL,
     status TEXT NOT NULL DEFAULT 'enrolled' CHECK (status IN ('enrolled', 'active', 'degraded', 'offline', 'revoked')),
     current_health_state TEXT NOT NULL DEFAULT 'good' CHECK (current_health_state IN ('excellent', 'good', 'fair', 'poor')),
+    source_timezone TEXT NOT NULL DEFAULT 'UTC',
     last_heartbeat_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
-    CONSTRAINT uq_collectors_org_name UNIQUE (organization_id, name)
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_collectors_org_id UNIQUE (organization_id, id),
+    CONSTRAINT uq_collectors_org_name UNIQUE (organization_id, name),
+    CONSTRAINT uq_collectors_api_key_hash UNIQUE (api_key_hash)
 );
 
 CREATE TRIGGER trg_collectors_updated_at
@@ -112,14 +112,17 @@ CREATE TRIGGER trg_collectors_updated_at
 CREATE TABLE IF NOT EXISTS public.collector_heartbeats (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     organization_id UUID NOT NULL REFERENCES public.organizations(id) ON DELETE CASCADE,
-    collector_id UUID NOT NULL REFERENCES public.collectors(id) ON DELETE CASCADE,
+    collector_id UUID NOT NULL,
+    source_timezone TEXT NOT NULL DEFAULT 'UTC',
     sent_at_utc TIMESTAMPTZ NOT NULL,
-    received_at_utc TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    received_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
     clock_skew_ms INTEGER NOT NULL DEFAULT 0,
     agent_cpu_pct NUMERIC(5, 2) CHECK (agent_cpu_pct >= 0 AND agent_cpu_pct <= 100),
     agent_memory_mb NUMERIC(9, 2) CHECK (agent_memory_mb >= 0),
     buffer_queue_depth INTEGER NOT NULL DEFAULT 0 CHECK (buffer_queue_depth >= 0),
-    status TEXT NOT NULL DEFAULT 'healthy' CHECK (status IN ('healthy', 'degraded', 'offline'))
+    status TEXT NOT NULL DEFAULT 'healthy' CHECK (status IN ('healthy', 'degraded', 'offline')),
+    CONSTRAINT fk_heartbeats_collector FOREIGN KEY (organization_id, collector_id)
+        REFERENCES public.collectors(organization_id, id) ON DELETE CASCADE
 );
 
 -- =============================================================================
@@ -128,17 +131,25 @@ CREATE TABLE IF NOT EXISTS public.collector_heartbeats (
 CREATE TABLE IF NOT EXISTS public.telemetry_events (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     organization_id UUID NOT NULL REFERENCES public.organizations(id) ON DELETE CASCADE,
-    collector_id UUID NOT NULL REFERENCES public.collectors(id) ON DELETE CASCADE,
+    collector_id UUID NOT NULL,
     batch_id UUID NOT NULL,
     client_event_id TEXT NOT NULL,
     event_type TEXT NOT NULL CHECK (event_type IN ('system_metrics', 'network_metrics', 'service_probe', 'health_summary')),
+    source_timezone TEXT NOT NULL DEFAULT 'UTC',
     recorded_at_utc TIMESTAMPTZ NOT NULL,
-    ingested_at_utc TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    ingested_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
     health_state TEXT NOT NULL CHECK (health_state IN ('excellent', 'good', 'fair', 'poor')),
     composite_score NUMERIC(5, 2) NOT NULL CHECK (composite_score >= 0.00 AND composite_score <= 100.00),
     metrics_payload JSONB NOT NULL,
     egress_proof_hash CHAR(64) NOT NULL,
-    CONSTRAINT uq_telemetry_idempotency UNIQUE (organization_id, batch_id, client_event_id)
+    CONSTRAINT fk_telemetry_collector FOREIGN KEY (organization_id, collector_id)
+        REFERENCES public.collectors(organization_id, id) ON DELETE CASCADE,
+    CONSTRAINT uq_telemetry_events_org_id UNIQUE (organization_id, id),
+    CONSTRAINT uq_telemetry_idempotency UNIQUE (organization_id, batch_id, client_event_id),
+    CONSTRAINT chk_telemetry_payload_no_secrets CHECK (
+        NOT (metrics_payload ?| ARRAY['password', 'secret', 'token', 'auth', 'authorization', 'cookie', 'raw_log', 'raw_payload', 'cmdline', 'args'])
+    ),
+    CONSTRAINT chk_telemetry_payload_size CHECK (pg_column_size(metrics_payload) <= 65536)
 );
 
 -- =============================================================================
@@ -147,7 +158,7 @@ CREATE TABLE IF NOT EXISTS public.telemetry_events (
 CREATE TABLE IF NOT EXISTS public.incidents (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     organization_id UUID NOT NULL REFERENCES public.organizations(id) ON DELETE CASCADE,
-    collector_id UUID REFERENCES public.collectors(id) ON DELETE SET NULL,
+    collector_id UUID,
     incident_number BIGINT GENERATED ALWAYS AS IDENTITY,
     title TEXT NOT NULL,
     severity TEXT NOT NULL CHECK (severity IN ('low', 'medium', 'high', 'critical')),
@@ -168,8 +179,11 @@ CREATE TABLE IF NOT EXISTS public.incidents (
     recommendation_playbook JSONB NOT NULL DEFAULT '[]'::jsonb,
     started_at_utc TIMESTAMPTZ NOT NULL,
     resolved_at_utc TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_incidents_collector FOREIGN KEY (organization_id, collector_id)
+        REFERENCES public.collectors(organization_id, id) ON DELETE SET NULL,
+    CONSTRAINT uq_incidents_org_id UNIQUE (organization_id, id),
     CONSTRAINT chk_incident_resolution CHECK (resolved_at_utc IS NULL OR resolved_at_utc >= started_at_utc)
 );
 
@@ -184,15 +198,19 @@ CREATE TRIGGER trg_incidents_updated_at
 CREATE TABLE IF NOT EXISTS public.incident_evidence (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     organization_id UUID NOT NULL REFERENCES public.organizations(id) ON DELETE CASCADE,
-    incident_id UUID NOT NULL REFERENCES public.incidents(id) ON DELETE CASCADE,
-    telemetry_event_id UUID REFERENCES public.telemetry_events(id) ON DELETE SET NULL,
+    incident_id UUID NOT NULL,
+    telemetry_event_id UUID,
     signal_name TEXT NOT NULL,
     baseline_value NUMERIC(14, 4) NOT NULL,
     observed_value NUMERIC(14, 4) NOT NULL,
     z_score NUMERIC(9, 4) NOT NULL,
     evidence_type TEXT NOT NULL CHECK (evidence_type IN ('statistical_anomaly', 'threshold_breach', 'temporal_correlation')),
     detected_at_utc TIMESTAMPTZ NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_incident_evidence_incident FOREIGN KEY (organization_id, incident_id)
+        REFERENCES public.incidents(organization_id, id) ON DELETE CASCADE,
+    CONSTRAINT fk_incident_evidence_telemetry FOREIGN KEY (organization_id, telemetry_event_id)
+        REFERENCES public.telemetry_events(organization_id, id) ON DELETE SET NULL
 );
 
 -- =============================================================================
@@ -210,8 +228,8 @@ CREATE TABLE IF NOT EXISTS public.privacy_policies (
     max_payload_bytes INTEGER NOT NULL DEFAULT 65536 CHECK (max_payload_bytes > 0 AND max_payload_bytes <= 262144),
     enforce_strict_schema BOOLEAN NOT NULL DEFAULT true,
     is_active BOOLEAN NOT NULL DEFAULT true,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT uq_privacy_policies_org_version UNIQUE (organization_id, policy_version)
 );
 
@@ -226,17 +244,24 @@ CREATE TRIGGER trg_privacy_policies_updated_at
 CREATE TABLE IF NOT EXISTS public.egress_proofs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     organization_id UUID NOT NULL REFERENCES public.organizations(id) ON DELETE CASCADE,
-    collector_id UUID NOT NULL REFERENCES public.collectors(id) ON DELETE CASCADE,
+    collector_id UUID NOT NULL,
     batch_id UUID NOT NULL,
+    source_timezone TEXT NOT NULL DEFAULT 'UTC',
     transmitted_at_utc TIMESTAMPTZ NOT NULL,
-    payload_byte_size INTEGER NOT NULL CHECK (payload_byte_size > 0),
+    payload_byte_size INTEGER NOT NULL CHECK (payload_byte_size > 0 AND payload_byte_size <= 262144),
     sha256_checksum CHAR(64) NOT NULL,
     item_count INTEGER NOT NULL CHECK (item_count > 0),
     privacy_compliance_status TEXT NOT NULL DEFAULT 'certified_metadata_only'
         CHECK (privacy_compliance_status IN ('certified_metadata_only', 'suspicious_payload_detected', 'rejected')),
     audit_metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-    verified_at_utc TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
-    CONSTRAINT uq_egress_proofs_org_batch UNIQUE (organization_id, batch_id)
+    verified_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_egress_proofs_collector FOREIGN KEY (organization_id, collector_id)
+        REFERENCES public.collectors(organization_id, id) ON DELETE CASCADE,
+    CONSTRAINT uq_egress_proofs_org_batch UNIQUE (organization_id, batch_id),
+    CONSTRAINT chk_egress_checksum_format CHECK (sha256_checksum ~* '^[a-f0-9]{64}$'),
+    CONSTRAINT chk_egress_metadata_no_secrets CHECK (
+        NOT (audit_metadata ?| ARRAY['password', 'secret', 'token', 'auth', 'authorization', 'cookie', 'raw_log', 'raw_payload'])
+    )
 );
 
 -- =============================================================================
@@ -252,7 +277,10 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
     target_id UUID,
     details JSONB NOT NULL DEFAULT '{}'::jsonb,
     ip_address_hash CHAR(64),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT chk_audit_logs_details_no_secrets CHECK (
+        NOT (details ?| ARRAY['password', 'secret', 'token', 'auth', 'authorization', 'cookie'])
+    )
 );
 
 -- =============================================================================

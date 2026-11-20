@@ -1,17 +1,19 @@
-.env
+﻿.env
 .env.*
 !.env.example
 
 .venv/
 __pycache__/
+.pytest_cache/
 *.pyc
 
 node_modules/
 .next/
 dist/
 
-data/raw/
-data/outbox.db
-data/*.sqlite
+data/*
+!data/.gitkeep
+*.sqlite
+*.sqlite3
 
 .DS_Store
