@@ -182,7 +182,7 @@ CREATE TABLE IF NOT EXISTS public.incidents (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT fk_incidents_collector FOREIGN KEY (organization_id, collector_id)
-        REFERENCES public.collectors(organization_id, id) ON DELETE SET NULL,
+        REFERENCES public.collectors(organization_id, id) ON DELETE SET NULL (collector_id),
     CONSTRAINT uq_incidents_org_id UNIQUE (organization_id, id),
     CONSTRAINT chk_incident_resolution CHECK (resolved_at_utc IS NULL OR resolved_at_utc >= started_at_utc)
 );
@@ -210,7 +210,7 @@ CREATE TABLE IF NOT EXISTS public.incident_evidence (
     CONSTRAINT fk_incident_evidence_incident FOREIGN KEY (organization_id, incident_id)
         REFERENCES public.incidents(organization_id, id) ON DELETE CASCADE,
     CONSTRAINT fk_incident_evidence_telemetry FOREIGN KEY (organization_id, telemetry_event_id)
-        REFERENCES public.telemetry_events(organization_id, id) ON DELETE SET NULL
+        REFERENCES public.telemetry_events(organization_id, id) ON DELETE SET NULL (telemetry_event_id)
 );
 
 -- =============================================================================
